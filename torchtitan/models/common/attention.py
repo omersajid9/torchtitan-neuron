@@ -69,6 +69,8 @@ __all__ = [
     "get_efficient_causal_mask_mod_for_packed_document",
     "get_fixed_block_mask_mod",
     "get_sliding_window_mask_mod",
+    "register_kv_replication_checkpoint_hooks",
+    "replicated_kv_projection_config",
 ]
 
 
@@ -720,6 +722,194 @@ class QKVLinear(BaseQKVLinear):
         return xq, xk, xv
 
 
+def replicated_kv_projection_config(
+    linear_config: "Linear.Config",
+    *,
+    num_kv_heads: int,
+    replication_factor: int,
+) -> "Linear.Config":
+    """Grow a separate K or V projection config to hold replicated KV heads.
+
+    For attention modules that keep ``wk``/``wv`` as their own Linears instead of a fused
+    ``wqkv`` -- the gated-query variants, where a 2x-wide ``wq`` does not fit the fused
+    layout. ``out_features`` scales by ``replication_factor``; the query projection is
+    untouched, because query heads redistribute across ranks rather than duplicate.
+
+    ``param_init`` is wrapped rather than rebuilt: the existing callable draws at the stock
+    shape, which is what must be replicated. Every replica of a head therefore holds the
+    same values -- replicas that diverged would make attention wrong rather than merely
+    different -- and the draws themselves are the ones the unreplicated model makes.
+
+    Caveat on from-scratch init: ``Linear`` subclasses ``nn.Linear``, whose ``__init__``
+    consumes RNG in proportion to the weight size before ``init_states`` overwrites it, so a
+    wider replicated projection shifts the global RNG stream. Given the same stream, the
+    weights are bit-identical to the unreplicated model's; across a whole from-scratch model
+    build they are drawn from the same distributions but not the same stream position.
+
+    Pair this with :func:`register_kv_replication_checkpoint_hooks` so the on-disk
+    checkpoint keeps the unreplicated head count.
+    """
+    import dataclasses as _dataclasses
+
+    from torchtitan.distributed.kv_head_replication import expand_kv_projection_weight
+
+    if replication_factor == 1:
+        return linear_config
+    original_rows = linear_config.out_features
+
+    def _wrap(base_init):
+        def init(t, *args, **kwargs):
+            if t.shape[0] != original_rows * replication_factor:
+                raise ValueError(
+                    f"KV projection parameter has {t.shape[0]} rows, expected "
+                    f"{original_rows * replication_factor} "
+                    f"({original_rows} x replication_factor "
+                    f"{replication_factor}). Replicated init draws the whole "
+                    f"projection and copies it into a sharded DTensor; it cannot "
+                    f"initialize a pre-sharded plain tensor, because one rank's "
+                    f"slice of the replicated layout is not an expansion of its "
+                    f"slice of the original."
+                )
+            original = t.new_empty((original_rows, *t.shape[1:]))
+            base_init(original, *args, **kwargs)
+            expanded = expand_kv_projection_weight(
+                original,
+                num_kv_heads=num_kv_heads,
+                replication_factor=replication_factor,
+            )
+            # copy_ into a leaf parameter needs no_grad; the init runs outside autograd.
+            with torch.no_grad():
+                t.copy_(expanded)
+
+        return init
+
+    return _dataclasses.replace(
+        linear_config,
+        out_features=original_rows * replication_factor,
+        param_init={
+            name: _wrap(base)
+            for name, base in (linear_config.param_init or {}).items()
+        },
+    )
+
+
+def register_kv_replication_checkpoint_hooks(
+    module: Module,
+    *,
+    projection_names: tuple[str, ...],
+    num_kv_heads: int,
+    replication_factor: int,
+) -> None:
+    """Make a KV-replicated module checkpoint in the unreplicated layout.
+
+    Registers a save hook that contracts each named projection back to ``num_kv_heads``
+    heads and a load hook that expands an unreplicated checkpoint to this module's head
+    count. The on-disk format therefore never changes with the tensor-parallel degree: a
+    tp=8 run reads and writes exactly what a tp=4 run does.
+
+    ``projection_names`` are child module names holding K or V projections
+    (``("wk", "wv")`` for the gated-query attentions). ``num_kv_heads`` is the
+    CHECKPOINT's count, not this module's.
+
+    A no-op at ``replication_factor == 1``, so callers need no branch.
+    """
+    from torchtitan.distributed.kv_head_replication import (
+        contract_kv_projection_weight,
+        expand_kv_projection_weight,
+    )
+
+    if replication_factor == 1:
+        return
+
+    def _replicate_to_local(tensor: torch.Tensor) -> torch.Tensor:
+        # Gather to Replicate so the head-leading reshape is local: the replica axis is
+        # interior to the output dim, so a Shard(0) view of it is not reshapable in place.
+        # Mirrors what FusedQKVLinear's hooks do for the fused weight.
+        if isinstance(tensor, DTensor):
+            return tensor.redistribute(
+                tensor.device_mesh, [Replicate()] * tensor.device_mesh.ndim
+            )
+        return tensor
+
+    def _contract_on_save(module, state_dict, prefix, local_metadata) -> None:
+        for name in projection_names:
+            for param in ("weight", "bias"):
+                key = f"{prefix}{name}.{param}"
+                if key not in state_dict:
+                    continue
+                state_dict[key] = contract_kv_projection_weight(
+                    _replicate_to_local(state_dict[key]),
+                    num_kv_heads=num_kv_heads,
+                    replication_factor=replication_factor,
+                )
+
+    def _expand_on_load(module, state_dict, prefix, *args) -> None:
+        for name in projection_names:
+            for param in ("weight", "bias"):
+                key = f"{prefix}{name}.{param}"
+                if key not in state_dict:
+                    continue
+                state_dict[key] = expand_kv_projection_weight(
+                    _replicate_to_local(state_dict[key]),
+                    num_kv_heads=num_kv_heads,
+                    replication_factor=replication_factor,
+                )
+
+    module.register_state_dict_post_hook(_contract_on_save)
+    module.register_load_state_dict_pre_hook(_expand_on_load)
+
+
+def _replicated_wqkv_config(config) -> "Linear.Config":
+    """Grow the fused ``wqkv`` Linear config to hold replicated KV heads.
+
+    ``out_features`` follows the same formula the builder uses,
+    ``(n_heads + 2 * n_kv_heads) * head_dim``, with the replicated KV count: 6144 -> 8192 at
+    factor 2 and -> 12288 at factor 4 for Qwen3.5-9B. Sub-linear growth, because only K and V
+    duplicate while the query heads redistribute.
+
+    ``param_init`` is wrapped rather than rebuilt: the existing callable already draws q/k/v at the
+    stock shapes and assembles the ORIGINAL fused layout, which is exactly what must be replicated.
+    Drawing at the original shapes also guarantees every replica of a KV head holds the same
+    values -- replicas that diverged would make attention wrong rather than merely different.
+    See ``replicated_kv_projection_config`` for the one way init is NOT identical to the
+    unreplicated model's: the wider Linear's discarded ``nn.Linear`` init shifts the RNG stream.
+    """
+    import dataclasses as _dataclasses
+
+    from torchtitan.distributed.kv_head_replication import expand_fused_qkv_weight
+
+    factor = config.kv_replication_factor
+    num_kv_heads = config.n_kv_heads
+    heads_per_kv = config.n_heads // num_kv_heads
+    head_dim = config.head_dim
+    original_rows = num_kv_heads * (heads_per_kv + 2) * head_dim
+
+    def _wrap(base_init):
+        def init(t, *args, **kwargs):
+            original = t.new_empty((original_rows, *t.shape[1:]))
+            base_init(original, *args, **kwargs)
+            expanded = expand_fused_qkv_weight(
+                original,
+                num_kv_heads=num_kv_heads,
+                heads_per_kv=heads_per_kv,
+                head_dim=head_dim,
+                replication_factor=factor,
+            )
+            # copy_ into a leaf parameter needs no_grad; the init runs outside autograd.
+            with torch.no_grad():
+                t.copy_(expanded)
+
+        return init
+
+    return _dataclasses.replace(
+        config.wqkv,
+        out_features=(config.n_heads + 2 * num_kv_heads * factor) * head_dim,
+        param_init={
+            name: _wrap(base) for name, base in (config.wqkv.param_init or {}).items()
+        },
+    )
+
+
 class FusedQKVLinear(BaseQKVLinear):
     """Single fused linear projection, split along R dimension.
 
@@ -739,6 +929,12 @@ class FusedQKVLinear(BaseQKVLinear):
         n_heads: int
         n_kv_heads: int
         wqkv: Linear.Config
+        #: How many tensor-parallel ranks share each KV head. 1 shards KV heads the ordinary way.
+        #: Above 1, each KV head is replicated so that tp > n_kv_heads can still give every rank a
+        #: whole head -- which is what lets a 4-KV-head model run at tp=8. ``n_kv_heads`` keeps the
+        #: CHECKPOINT's count; this module holds ``n_kv_heads * kv_replication_factor``.
+        #: Set by Decoder.update_from_config, which owns the tensor-parallel degree.
+        kv_replication_factor: int = 1
 
     def __init__(self, config: Config):
         super().__init__(config)
@@ -747,9 +943,28 @@ class FusedQKVLinear(BaseQKVLinear):
                 f"n_heads ({config.n_heads}) must be divisible by "
                 f"n_kv_heads ({config.n_kv_heads}) for fused QKV"
             )
-        self.wqkv = config.wqkv.build()
-        self.heads_per_kv = config.n_heads // config.n_kv_heads
+        factor = config.kv_replication_factor
+        if factor < 1:
+            raise ValueError(
+                f"kv_replication_factor must be positive, got {factor}"
+            )
+        # The checkpoint layout, which both state_dict hooks convert at their boundary.
+        self.checkpoint_n_kv_heads = config.n_kv_heads
+        self.checkpoint_heads_per_kv = config.n_heads // config.n_kv_heads
+        self.kv_replication_factor = factor
+        if self.checkpoint_heads_per_kv % factor:
+            raise ValueError(
+                f"n_heads // n_kv_heads ({self.checkpoint_heads_per_kv}) must be divisible "
+                f"by kv_replication_factor ({factor}) so each replicated group gets a whole "
+                f"number of query heads"
+            )
+        # The in-memory layout, which is what sharding and forward see.
+        self.n_kv_heads = config.n_kv_heads * factor
+        self.heads_per_kv = config.n_heads // self.n_kv_heads
         self.r_dim = self.heads_per_kv + 2
+        self.wqkv = (
+            config.wqkv if factor == 1 else _replicated_wqkv_config(config)
+        ).build()
         self.register_state_dict_post_hook(self._split_qkv_on_save)
         self.register_load_state_dict_pre_hook(self._merge_qkv_on_load)
 
@@ -806,14 +1021,38 @@ class FusedQKVLinear(BaseQKVLinear):
 
     @staticmethod
     def _split_qkv_on_save(module, state_dict, prefix, local_metadata) -> None:
-        """Split fused ``wqkv`` into stock ``wq``/``wk``/``wv`` (weight and bias)."""
-        hd, hpk, r = module.head_dim, module.heads_per_kv, module.r_dim
+        """Split fused ``wqkv`` into stock ``wq``/``wk``/``wv`` (weight and bias).
+
+        Under KV replication this first contracts back to the checkpoint's KV-head count, so the
+        saved checkpoint is identical to one an unreplicated run would write. Without that, a tp=8
+        run would emit 8 KV heads that no tp=4 run could load -- silently, while training looked
+        healthy.
+        """
+        from torchtitan.distributed.kv_head_replication import contract_fused_qkv_weight
+
+        factor = getattr(module, "kv_replication_factor", 1)
+        hd = module.head_dim
+        # Report the checkpoint's layout, not the in-memory one.
+        hpk = module.checkpoint_heads_per_kv if factor > 1 else module.heads_per_kv
+        r = hpk + 2
 
         for param, ndim in (("weight", 4), ("bias", 3)):
             key = f"{prefix}wqkv.{param}"
             if key not in state_dict:
                 continue
             tensor = state_dict.pop(key)
+            if factor > 1:
+                if isinstance(tensor, DTensor):
+                    tensor = tensor.redistribute(
+                        tensor.device_mesh, [Replicate()] * tensor.device_mesh.ndim
+                    )
+                tensor = contract_fused_qkv_weight(
+                    tensor,
+                    num_kv_heads=module.checkpoint_n_kv_heads,
+                    heads_per_kv=hpk,
+                    head_dim=hd,
+                    replication_factor=factor,
+                )
             n_kv = tensor.shape[0] // (r * hd)
             tail = (tensor.shape[1],) if ndim == 4 else ()
 
@@ -855,8 +1094,17 @@ class FusedQKVLinear(BaseQKVLinear):
 
     @staticmethod
     def _merge_qkv_on_load(module, state_dict, prefix, *args) -> None:
-        """Merge stock ``wq``/``wk``/``wv`` back into fused ``wqkv`` (weight and bias)."""
-        hd, hpk = module.head_dim, module.heads_per_kv
+        """Merge stock ``wq``/``wk``/``wv`` back into fused ``wqkv`` (weight and bias).
+
+        Under KV replication the checkpoint still holds the unreplicated KV heads, so this merges
+        at the checkpoint's layout and then expands -- the inverse of what the save hook does.
+        """
+        from torchtitan.distributed.kv_head_replication import expand_fused_qkv_weight
+
+        factor = getattr(module, "kv_replication_factor", 1)
+        hd = module.head_dim
+        # Merge at the checkpoint's grouping; the expansion below moves it to this module's.
+        hpk = module.checkpoint_heads_per_kv if factor > 1 else module.heads_per_kv
 
         for param, ndim in (("weight", 4), ("bias", 3)):
             keys = [f"{prefix}{w}.{param}" for w in ("wq", "wk", "wv")]
@@ -876,9 +1124,16 @@ class FusedQKVLinear(BaseQKVLinear):
             q = wq.reshape(n_kv, hpk, hd, *tail)
             k = wk.reshape(n_kv, 1, hd, *tail)
             v = wv.reshape(n_kv, 1, hd, *tail)
-            state_dict[f"{prefix}wqkv.{param}"] = torch.cat([q, k, v], dim=1).reshape(
-                -1, *tail
-            )
+            fused = torch.cat([q, k, v], dim=1).reshape(-1, *tail)
+            if factor > 1:
+                fused = expand_fused_qkv_weight(
+                    fused,
+                    num_kv_heads=n_kv,
+                    heads_per_kv=hpk,
+                    head_dim=hd,
+                    replication_factor=factor,
+                )
+            state_dict[f"{prefix}wqkv.{param}"] = fused
 
 
 class GQAttention(BaseAttention):

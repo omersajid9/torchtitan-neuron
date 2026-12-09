@@ -196,3 +196,128 @@ class TestFusedQKVForwardContiguity(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# KV-head replication lets tensor parallelism exceed n_kv_heads: each KV head is duplicated so
+# every rank still owns a whole head. The checkpoint format must not change, so these tests drive
+# the real module's state_dict hooks rather than the arithmetic underneath (that is covered by
+# tests/unit_tests/test_kv_head_replication.py).
+_FACTOR = 2
+_REPLICATED_N_KV = _N_KV_HEADS * _FACTOR  # 4
+_REPLICATED_HPK = _N_HEADS // _REPLICATED_N_KV  # 1
+_REPLICATED_WQKV_OUT = (_N_HEADS + 2 * _REPLICATED_N_KV) * _HEAD_DIM  # 96
+
+
+def _build_replicated(with_bias: bool = False) -> FusedQKVLinear:
+    """A fused projection whose KV heads are replicated, as tp > n_kv_heads requires.
+
+    n_kv_heads stays the CHECKPOINT's count; the factor is what grows the module.
+    """
+    return FusedQKVLinear.Config(
+        head_dim=_HEAD_DIM,
+        n_heads=_N_HEADS,
+        n_kv_heads=_N_KV_HEADS,
+        wqkv=Linear.Config(in_features=_DIM, out_features=_WQKV_OUT, bias=with_bias),
+        kv_replication_factor=_FACTOR,
+    ).build()
+
+
+class TestFusedQKVKVReplication(unittest.TestCase):
+    def test_module_grows_sublinearly_and_keeps_checkpoint_layout(self):
+        replicated = _build_replicated()
+        # Only K and V duplicate; the query heads redistribute, so growth is below the factor.
+        self.assertEqual(replicated.wqkv.weight.shape[0], _REPLICATED_WQKV_OUT)
+        self.assertLess(_REPLICATED_WQKV_OUT / _WQKV_OUT, _FACTOR)
+        # In-memory layout.
+        self.assertEqual(replicated.n_kv_heads, _REPLICATED_N_KV)
+        self.assertEqual(replicated.heads_per_kv, _REPLICATED_HPK)
+        self.assertEqual(replicated.r_dim, _REPLICATED_HPK + 2)
+        # Checkpoint layout, which the hooks convert at their boundary.
+        self.assertEqual(replicated.checkpoint_n_kv_heads, _N_KV_HEADS)
+        self.assertEqual(replicated.checkpoint_heads_per_kv, _HPK)
+
+    def test_stock_checkpoint_loads_and_saves_unchanged(self):
+        """The whole point: an unreplicated checkpoint round-trips through a replicated module.
+
+        If the save-side inverse were wrong, a tp=8 run would emit more KV heads than the model
+        really has and no tp=4 run could read it -- silently, while training looked healthy.
+        """
+        stock = _build_stock()
+        source = {k: v.clone() for k, v in stock.state_dict().items()}
+
+        replicated = _build_replicated()
+        replicated.load_state_dict(source)
+        saved = replicated.state_dict()
+
+        self.assertEqual(sorted(saved), sorted(source))
+        for key, want in source.items():
+            self.assertEqual(saved[key].shape, want.shape, key)
+            torch.testing.assert_close(saved[key], want, rtol=0, atol=0, msg=key)
+
+    def test_replicated_module_matches_unreplicated_on_the_same_checkpoint(self):
+        """Both modules load one checkpoint; every replica must hold the same K/V values."""
+        stock = _build_stock()
+        source = {k: v.clone() for k, v in stock.state_dict().items()}
+
+        plain = _build_fused()
+        plain.load_state_dict({k: v.clone() for k, v in source.items()})
+        replicated = _build_replicated()
+        replicated.load_state_dict({k: v.clone() for k, v in source.items()})
+
+        plain_w = plain.wqkv.weight.reshape(_N_KV_HEADS, _R_DIM, _HEAD_DIM, _DIM)
+        rep_w = replicated.wqkv.weight.reshape(
+            _N_KV_HEADS, _FACTOR, _REPLICATED_HPK + 2, _HEAD_DIM, _DIM
+        )
+        for group in range(_N_KV_HEADS):
+            for replica in range(_FACTOR):
+                # K and V identical across replicas, and equal to the unreplicated module's.
+                torch.testing.assert_close(
+                    rep_w[group, replica, _REPLICATED_HPK], plain_w[group, _HPK], rtol=0, atol=0
+                )
+                torch.testing.assert_close(
+                    rep_w[group, replica, _REPLICATED_HPK + 1],
+                    plain_w[group, _HPK + 1],
+                    rtol=0,
+                    atol=0,
+                )
+                # Query heads partitioned, not duplicated.
+                for local_q in range(_REPLICATED_HPK):
+                    torch.testing.assert_close(
+                        rep_w[group, replica, local_q],
+                        plain_w[group, replica * _REPLICATED_HPK + local_q],
+                        rtol=0,
+                        atol=0,
+                    )
+
+    def test_bias_round_trips_too(self):
+        stock = _build_stock(with_bias=True)
+        source = {k: v.clone() for k, v in stock.state_dict().items()}
+        replicated = _build_replicated(with_bias=True)
+        replicated.load_state_dict(source)
+        saved = replicated.state_dict()
+        for key, want in source.items():
+            torch.testing.assert_close(saved[key], want, rtol=0, atol=0, msg=key)
+
+    def test_factor_must_divide_the_query_group(self):
+        """3 does not divide 2 query heads per group, so refuse rather than round."""
+        with self.assertRaisesRegex(ValueError, "kv_replication_factor"):
+            FusedQKVLinear.Config(
+                head_dim=_HEAD_DIM,
+                n_heads=_N_HEADS,
+                n_kv_heads=_N_KV_HEADS,
+                wqkv=Linear.Config(in_features=_DIM, out_features=_WQKV_OUT),
+                kv_replication_factor=3,
+            ).build()
+
+    def test_factor_one_is_the_unreplicated_module(self):
+        plain = _build_fused()
+        explicit = FusedQKVLinear.Config(
+            head_dim=_HEAD_DIM,
+            n_heads=_N_HEADS,
+            n_kv_heads=_N_KV_HEADS,
+            wqkv=Linear.Config(in_features=_DIM, out_features=_WQKV_OUT),
+            kv_replication_factor=1,
+        ).build()
+        self.assertEqual(explicit.wqkv.weight.shape, plain.wqkv.weight.shape)
+        self.assertEqual(explicit.heads_per_kv, plain.heads_per_kv)
+        self.assertEqual(explicit.r_dim, plain.r_dim)

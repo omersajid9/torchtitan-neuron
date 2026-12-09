@@ -44,7 +44,9 @@ def _make_trainer_config(tp: int, seq_len: int = 2048):
     return SimpleNamespace(training=training, parallelism=parallelism)
 
 
-def _make_llama3_config(n_heads: int, n_kv_heads: int | None) -> "Llama3Model.Config":
+def _make_llama3_config(
+    n_heads: int, n_kv_heads: int | None, fuse_qkv: bool = False
+) -> "Llama3Model.Config":
     """Build a minimal Llama3Model.Config with the given head counts."""
     from torchtitan.models.common.attention import ScaledDotProductAttention
     from torchtitan.models.common.config_utils import make_ffn_config, make_gqa_config
@@ -64,6 +66,7 @@ def _make_llama3_config(n_heads: int, n_kv_heads: int | None) -> "Llama3Model.Co
                     dim=_DIM,
                     n_heads=n_heads,
                     n_kv_heads=n_kv_heads,
+                    fuse_qkv=fuse_qkv,
                     wqkv_param_init=_LINEAR_INIT,
                     wo_param_init=_LINEAR_INIT,
                     inner_attention=ScaledDotProductAttention.Config(),
@@ -99,14 +102,48 @@ class TestTPKVHeadsValidation(unittest.TestCase):
     n_kv_heads are not divisible by tensor_parallel_degree."""
 
     # ------------------------------------------------------------------
-    # n_kv_heads not divisible by TP  →  should raise
+    # n_kv_heads not divisible by TP  ->  should raise
     # ------------------------------------------------------------------
 
     def test_llama3_kv_heads_not_divisible_raises(self):
-        """n_kv_heads=2, tp=4 → fractional KV heads per rank → ValueError."""
-        cfg = _make_llama3_config(n_heads=8, n_kv_heads=2)
+        """n_kv_heads=3, tp=4 -> tp neither divides nor is divisible -> ValueError.
+
+        3 is the case no regime handles: sharding needs tp to divide n_kv_heads and
+        replication needs n_kv_heads to divide tp, so a rank would get a fraction of a
+        head either way. (n_kv_heads=2 at tp=4 is NOT this case any more -- see
+        test_llama3_fused_qkv_above_kv_heads_replicates.)
+        """
+        cfg = _make_llama3_config(n_heads=8, n_kv_heads=3)
         with self.assertRaises(ValueError):
             cfg.update_from_config(config=_make_trainer_config(tp=4))
+
+    def test_llama3_separate_qkv_above_kv_heads_raises(self):
+        """tp > n_kv_heads needs replication, which only the fused projection implements."""
+        cfg = _make_llama3_config(n_heads=8, n_kv_heads=2, fuse_qkv=False)
+        with self.assertRaisesRegex(ValueError, "kv_replication_factor"):
+            cfg.update_from_config(config=_make_trainer_config(tp=4))
+
+    # ------------------------------------------------------------------
+    # tp > n_kv_heads with a fused projection  ->  KV heads replicate
+    # ------------------------------------------------------------------
+
+    def test_llama3_fused_qkv_above_kv_heads_replicates(self):
+        """n_kv_heads=2, tp=4 -> each head shared by 2 ranks, factor recorded on the config."""
+        cfg = _make_llama3_config(n_heads=8, n_kv_heads=2, fuse_qkv=True)
+        cfg.update_from_config(config=_make_trainer_config(tp=4))
+        for layer in cfg.layers:
+            self.assertEqual(layer.attention.qkv_linear.kv_replication_factor, 2)
+
+    def test_llama3_fused_qkv_at_kv_heads_does_not_replicate(self):
+        """tp == n_kv_heads shards one whole head per rank; no replication.
+
+        Pins that the factor is only set when it is needed: a stray factor of 1 would be
+        harmless, but a stray factor above 1 would widen the projection for nothing.
+        """
+        cfg = _make_llama3_config(n_heads=8, n_kv_heads=4, fuse_qkv=True)
+        cfg.update_from_config(config=_make_trainer_config(tp=4))
+        for layer in cfg.layers:
+            self.assertEqual(layer.attention.qkv_linear.kv_replication_factor, 1)
 
     # ------------------------------------------------------------------
     # n_heads not divisible by TP  →  should raise

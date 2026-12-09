@@ -165,11 +165,21 @@ class Decoder(BaseModel):
                         f"tensor_parallel_degree ({tp}) must divide "
                         f"n_heads ({n_heads})."
                     )
-                if n_kv_heads % tp != 0:
+                # KV heads admit two regimes. At or below tp they shard: each rank
+                # owns one or more whole heads. Above tp they replicate: a whole
+                # number of ranks shares each head, which is what lets a 4-KV-head
+                # model run at tp=8 or tp=16. Neither regime may split a head --
+                # attention must see a head whole, and a split yields wrong
+                # gradients rather than an error, so reject that case here.
+                # See torchtitan/distributed/kv_head_replication.py.
+                if n_kv_heads % tp != 0 and tp % n_kv_heads != 0:
                     raise ValueError(
-                        f"tensor_parallel_degree ({tp}) must divide "
-                        f"n_kv_heads ({n_kv_heads})."
+                        f"tensor_parallel_degree ({tp}) must either divide "
+                        f"n_kv_heads ({n_kv_heads}) or be divisible by it, so "
+                        f"that no KV head is split across ranks."
                     )
+                if tp > n_kv_heads:
+                    self._enable_kv_head_replication(tp // n_kv_heads, tp=tp)
 
             for layer_cfg in self.layers:
                 if layer_cfg.moe is not None:
@@ -221,6 +231,57 @@ class Decoder(BaseModel):
                         layer_cfg.moe.router._debug_force_load_balance = (
                             debug.moe_force_load_balance
                         )
+
+        def _enable_kv_head_replication(self, factor: int, *, tp: int) -> None:
+            """Replicate KV heads so tensor parallelism can exceed ``n_kv_heads``.
+
+            Replication duplicates a KV head, which changes head counts and head indexing. An
+            attention variant that attaches per-head state, or that indexes heads itself, would
+            be silently wrong rather than broken by that. So the check is an allowlist, and the
+            allowlist is the ``kv_replication_factor`` config field: a module declares that field
+            only if it implements the transformation and checkpoints around it. Modules that do
+            not declare it are refused with an explanation rather than run.
+
+            Two declaration sites are supported, because the two dense attentions differ in where
+            the KV projections live:
+
+            - ``GQAttention`` keeps them in a fused ``qkv_linear``, so the field is on
+              ``FusedQKVLinear.Config``.
+            - the gated-query attentions (Qwen3.5's ``Qwen35Attention``) keep separate
+              ``wk``/``wv``, because a 2x-wide gated ``wq`` does not fit the fused layout, so the
+              field is on the attention config itself.
+
+            Not refused and not affected: linear-attention (Gated-Delta-Net) layers, which carry
+            no ``attention`` config at all and whose own head counts already divide the degrees we
+            care about. They simply carry no replication factor.
+            """
+            for index, layer_cfg in enumerate(self.layers):
+                attention_cfg = getattr(layer_cfg, "attention", None)
+                if attention_cfg is None:
+                    continue  # e.g. a linear-attention layer; nothing to replicate.
+                inner_cfg = getattr(attention_cfg, "inner_attention", None)
+                if not isinstance(inner_cfg, ScaledDotProductAttention.Config):
+                    raise ValueError(
+                        f"tensor_parallel_degree ({tp}) exceeds n_kv_heads, which requires "
+                        f"replicating KV heads, but layer {index} uses "
+                        f"{type(inner_cfg).__qualname__}. Only ScaledDotProductAttention is "
+                        f"supported: FlexAttention score_mods and VarlenAttention may index "
+                        f"heads themselves, which replication would silently invalidate."
+                    )
+                # Prefer the attention config's own field; fall back to a fused QKV child.
+                target = attention_cfg
+                if not hasattr(target, "kv_replication_factor"):
+                    target = getattr(attention_cfg, "qkv_linear", None)
+                if target is None or not hasattr(target, "kv_replication_factor"):
+                    raise ValueError(
+                        f"tensor_parallel_degree ({tp}) exceeds n_kv_heads, which requires "
+                        f"replicating KV heads, but layer {index} uses "
+                        f"{type(attention_cfg).__qualname__}, which does not declare a "
+                        f"kv_replication_factor. Only attention modules that implement KV-head "
+                        f"replication (and checkpoint in the unreplicated layout) declare it; "
+                        f"for the fused grouped-query path, rebuild with fuse_qkv=True."
+                    )
+                target.kv_replication_factor = factor
 
     # Set by the trainer when ChunkedLossWrapper is used, so lm_head is applied
     # per-chunk inside the loss function instead of in forward().

@@ -17,7 +17,12 @@ from torch.distributed.tensor import DTensor
 from torch.distributed.tensor.experimental import local_map
 
 from torchtitan.models.common import Conv1d, FeedForward, Linear
-from torchtitan.models.common.attention import AttentionMasksType, BaseAttention
+from torchtitan.models.common.attention import (
+    AttentionMasksType,
+    BaseAttention,
+    register_kv_replication_checkpoint_hooks,
+    replicated_kv_projection_config,
+)
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.utils import get_moe_model_nparams_and_flops
 from torchtitan.protocols.module import Module
@@ -391,19 +396,45 @@ class Qwen35Attention(BaseAttention):
         q_norm: OffsetRMSNorm.Config
         k_norm: OffsetRMSNorm.Config
         inner_attention: Module.Config
+        #: How many tensor-parallel ranks share each KV head. 1 shards KV heads the
+        #: ordinary way. Above 1, each KV head is replicated so that tp > n_kv_heads
+        #: still gives every rank a whole head -- which is what lets a 4-KV-head model
+        #: run at tp=8. ``n_kv_heads`` keeps the CHECKPOINT's count; this module holds
+        #: ``n_kv_heads * kv_replication_factor``. Set by Decoder.update_from_config,
+        #: which owns the tensor-parallel degree.
+        kv_replication_factor: int = 1
 
     def __init__(self, config: Config):
         super().__init__()
+        factor = config.kv_replication_factor
+        if factor < 1:
+            raise ValueError(f"kv_replication_factor must be positive, got {factor}")
         self.n_heads = config.n_heads
-        self.n_kv_heads = config.n_kv_heads
+        # The checkpoint's count, which the state_dict hooks convert at their boundary.
+        self.checkpoint_n_kv_heads = config.n_kv_heads
+        self.kv_replication_factor = factor
+        # The in-memory count, which is what sharding and forward see.
+        self.n_kv_heads = config.n_kv_heads * factor
         self.head_dim = config.head_dim
         self.rotary_dim = config.rotary_dim
+        # Computed from the replicated count, so at factor == n_heads / n_kv_heads each
+        # rank holds one query head against one KV head and grouped_gqa is off.
         self.enable_gqa = self.n_heads > self.n_kv_heads
 
+        # wq is untouched: query heads redistribute across the larger TP group rather
+        # than duplicate, so only K and V grow.
         self.wq = config.wq.build()
-        self.wk = config.wk.build()
-        self.wv = config.wv.build()
+        kv_kwargs = dict(
+            num_kv_heads=config.n_kv_heads, replication_factor=factor
+        )
+        self.wk = replicated_kv_projection_config(config.wk, **kv_kwargs).build()
+        self.wv = replicated_kv_projection_config(config.wv, **kv_kwargs).build()
         self.wo = config.wo.build()
+        # No-op at factor 1. Keeps the on-disk layout at the checkpoint's KV-head count,
+        # so a tp=8 run reads and writes what a tp=4 run does.
+        register_kv_replication_checkpoint_hooks(
+            self, projection_names=("wk", "wv"), **kv_kwargs
+        )
 
         self.rope = config.rope.build()
 
